@@ -248,6 +248,7 @@ async def _measure_utility(
 						"client_type": row.client_type,
 						"status": status,
 						"received": received,
+						"output_tokens": generation.usage.output_tokens if generation else None,
 						"quality": quality,
 						"latency_seconds": completed - arrival,
 						"arrival_delay_seconds": attempt_started - arrival,

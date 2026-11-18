@@ -13,6 +13,7 @@ from distillation.schemas import (
 	PromptRecord,
 	PromptSource,
 	TeacherGeneration,
+	TokenUsage,
 )
 from distillation.teacher_capacity import (
 	CapacitySLO,
@@ -158,6 +159,7 @@ async def test_measured_utility_stores_the_binding_and_refuses_other_arrivals(
 				model="fake",
 				generated_at=datetime.now(UTC),
 				message=Message(role="assistant", content="#### 2"),
+				usage=TokenUsage(output_tokens=3),
 				finish_reason="stop",
 				endpoint="fake",
 			).model_dump(mode="json"),
@@ -207,6 +209,7 @@ async def test_measured_utility_stores_the_binding_and_refuses_other_arrivals(
 	assert result["baseline"]["preflight_sha256"] == "abc"
 	assert json.loads(output.read_text())["baseline"] == binding
 	assert result["completion_rate"] == 1
+	assert [row["output_tokens"] for row in result["results"]] == [3, 3]
 	assert result["measurement_version"] == "utility-response-latency-v3"
 	# No binding keeps the original contract, so existing unbound measurements can resume.
 	unbound = await measure_utility(**{**kwargs, "output": tmp_path / "unbound.json"})

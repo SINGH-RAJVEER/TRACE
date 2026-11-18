@@ -637,3 +637,40 @@ def test_cli_group_runs_the_whole_flow(
 	summarized = cli.invoke(checkpoint_cli.app, ["summary", *args])
 	assert summarized.exit_code == 0, summarized.output
 	assert json.loads(summarized.output)["target_accuracy"] == 0.7
+
+
+def test_hybrid_students_include_pending_and_reject_stale_plans(
+	tmp_path: Path, suite: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	from distillation import hybrid_study as study
+
+	monkeypatch.setenv("STUDENT_SUITE", str(suite))
+	monkeypatch.setattr(checkpoint_learning, "load_export", fixture_loader)
+	arms = ("H6-paper", "unprotected")
+	study.write(
+		tmp_path / "live.json",
+		[{"seed": 42, "arm": arm, "attack": "A2", "campaign": {}} for arm in arms],
+	)
+	for arm in arms:
+		build_export(tmp_path / "students" / "s42" / arm / "A2" / "export")
+
+	def plan_only(cmd: list[str], *, check: bool) -> None:
+		if cmd[0] == "flock":
+			return
+		args = cmd[cmd.index("checkpoints") + 1 :]
+		assert check and args[0] == "plan"
+		result = CliRunner().invoke(checkpoint_cli.app, args)
+		assert result.exit_code == 0, result.output
+
+	monkeypatch.setattr("distillation.hybrid_study.subprocess.run", plan_only)
+	monkeypatch.setattr("distillation.hybrid_study.subprocess.check_output", lambda cmd: b"{}")
+	study.students(tmp_path, 0.7)
+	for arm in arms:
+		output = tmp_path / "students" / "s42" / arm / "A2" / "plan"
+		assert stage_ids(output, "end", 4) == ["e2", "e0", "e3", "e5"]
+
+	# A cached summary must not hide an older accepted-only plan.
+	plan_file = output / "plan.json"
+	study.write(plan_file, {**json.loads(plan_file.read_text()), "include_pending": False})
+	with pytest.raises(ValueError, match="including pending"):
+		study.students(tmp_path, 0.7)

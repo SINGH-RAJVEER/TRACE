@@ -294,3 +294,75 @@ def test_detectable_extractor_passes_and_binds_its_gate_record(
 	)
 	assert any(arm["escalates_beyond_benign"] for arm in record["arms"].values())
 	assert "not evidence of effectiveness" in record["purpose"]
+
+
+def test_hybrid_gate_uses_all_horizons(tmp_path: Path, frozen: dict[str, Path]) -> None:
+	from harness.calibration import HybridConfig
+
+	cal, refs = calibrate(
+		config=HarnessConfig(
+			task="gateway", window_size=10, reference_windows=2, bandwidth_sample=40
+		),
+		encoder=MarkerEncoder(),
+		fitting=_benign("f", 2, 20),
+		score_calibration=_benign("s", 8, 24),
+		policy_calibration=_benign("p", 8, 24),
+		hybrid=HybridConfig(profile="H1", audit_rate=0),
+	)
+	assert cal.hybrid
+	cal.hybrid.threshold = 1e6
+	save_calibration(tmp_path / "cal", cal, refs)
+	report = detectability(
+		calibration_dir=tmp_path / "cal",
+		schedule_dir=frozen["detected"],
+		benign_test=frozen["benign_test"],
+		policy="hybrid-mmd",
+		encoder=MarkerEncoder(),
+		embedding_cache=tmp_path / "cache",
+		accumulators=("paper",),
+	)
+	assert report["population"] == "all horizons"
+	assert report["arms"]["paper"]["benign"]["scored_horizons"] == 0
+	assert report["arms"]["paper"]["benign"]["horizons"] == 60
+	assert not report["detected"]
+
+
+def test_hybrid_comparison_uses_matched_fixture_and_rejects_stale_inputs(
+	tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	from distillation import hybrid_study as study
+	from harness.calibration import HybridConfig
+
+	# A single synthetic schedule and a small fake encoder, no model or study process.
+	monkeypatch.setattr(study, "ATTACKS", ("A2",))
+	monkeypatch.setattr(study, "SEEDS", (42,))
+	monkeypatch.setattr(study, "candidates", lambda: {"H1": (10, HybridConfig(profile="H1"))})
+	source = tmp_path / "inputs/s42"
+	(source / "benign").mkdir(parents=True)
+	for role in study.ROLES:
+		path = source / "benign" / f"{role}.detector.jsonl"
+		path.write_text("".join(row.model_dump_json() + "\n" for row in _benign(role, 10, 25)))
+	(source / "schedules").mkdir()
+	schedule = _schedule(source / "schedules/A2", "EXTRACT")
+	requests = schedule / "requests.jsonl"
+	requests.write_text(requests.read_text().replace("ag_news", "gsm8k"))
+	manifest = json.loads((schedule / "manifest.json").read_text())
+	manifest.update(
+		attack="A2",
+		seed=42,
+		attacker_partition="exploratory",
+		sha256={"requests.jsonl": study.digest(requests)},
+	)
+	study.write(schedule / "manifest.json", manifest)
+	cache = CachedEncoder(tmp_path / "cache", {"model": "fixture"}, MarkerEncoder)
+	rows = study.offline_seed(tmp_path, 42, cache, None)
+	assert {row["arm"] for row in rows} == {"H1-paper", "H1-instantaneous"}
+	assert all(
+		row["target_requests"] == 40 and row["target_estimated_tokens"] is None for row in rows
+	)
+	assert study.summarize(rows)[0]["metric"] == "target_share"
+	assert study.offline_seed(tmp_path, 42, cache, None) == rows
+	manifest["deadline_seconds"] = 100
+	study.write(schedule / "manifest.json", manifest)
+	with pytest.raises(ValueError, match="changed inputs"):
+		study.offline_seed(tmp_path, 42, cache, None)

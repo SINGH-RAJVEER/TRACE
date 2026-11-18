@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from harness.accumulators import DEFAULT_ACCUMULATORS, AccumulatorSpec
 from harness.encoder import Encoder
+from harness.hybrid import PROFILES, MMDScreen, Profile, confirmation_scorers, strongest
 from harness.mmd import SCALES, Array, WindowScorer, median_bandwidth
 from harness.serialization import SERIALIZATION, Task, detector_text
 from harness.shadow import ShadowCalibration, ShadowConfig, calibrate_shadow
@@ -97,7 +98,7 @@ class BenignRequest(BaseModel):
 class LevelThresholds(BaseModel):
 	thresholds: list[float]
 	achieved: list[float]
-	# Horizons fitted: those with at least one complete window, for every defense.
+	# Fitted horizons. Hybrid includes unpromoted accounts in this population.
 	units: int
 	# One-sided 95% Clopper-Pearson upper bounds on each achieved rate over `units`.
 	upper95: list[float] = Field(default_factory=list)
@@ -130,6 +131,37 @@ class MixtureControl(BaseModel):
 	share_below_null_median: float
 
 
+class HybridConfig(BaseModel):
+	profile: str | None = None
+	buffered: bool = False
+
+	def layout(self, size: int) -> Profile:
+		if self.profile is None:
+			return Profile(size)
+		if self.profile not in PROFILES:
+			raise ValueError(f"unknown hybrid profile {self.profile}")
+		return PROFILES[self.profile]
+
+	features_per_scale: int = Field(default=64, ge=1)
+	min_requests: int = Field(default=8, ge=1)
+	flag_rate: float = Field(default=0.05, gt=0, lt=1)
+	audit_rate: float = Field(default=0.01, ge=0, le=1)
+
+
+class HybridCalibration(BaseModel):
+	version: Literal["rff-prefix-v1", "rff-windows-v2"] = "rff-prefix-v1"
+	normalizers: dict[int, float] = Field(default_factory=dict)
+	extra_nulls: dict[int, list[float]] = Field(default_factory=dict)
+	qualified: Literal[False] = False
+	settings: HybridConfig
+	threshold: float
+	screen_units: int
+	screen_flag_rate: float
+	confirmation_thresholds: dict[str, LevelThresholds]
+	policy_promoted_horizons: int
+	policy_scored_horizons: int
+
+
 class Calibration(BaseModel):
 	"""The frozen calibration artifact. Reference embeddings are saved beside it."""
 
@@ -157,6 +189,7 @@ class Calibration(BaseModel):
 	# Shadow scorers from `calibrate --shadow`. Left out of the dump when absent, so a legacy
 	# artifact serializes, and hashes into policy revisions and state scopes, as before.
 	shadow: ShadowCalibration | None = Field(default=None, exclude_if=lambda value: value is None)
+	hybrid: HybridCalibration | None = Field(default=None, exclude_if=lambda value: value is None)
 	_aggregate_references: Array | None = PrivateAttr(default=None)
 
 	def _level_report(
@@ -324,11 +357,14 @@ class Calibration(BaseModel):
 				"recalibrate in a new directory"
 			)
 
-	def p_value(self, score: float) -> float:
+	def p_value(self, score: float, size: int | None = None) -> float:
 		"""Paper Eq. 3: the upper-tail rank of a score among benign calibration scores."""
-		m = len(self.calibration_scores)
-		below = int(np.searchsorted(self.calibration_scores, score, side="left"))
-		return (1 + m - below) / (m + 1)
+		scores = self.calibration_scores
+		if size is not None and size != self.config.window_size:
+			if self.hybrid is None:
+				raise ValueError("missing hybrid null")
+			scores = self.hybrid.extra_nulls[size]
+		return rank(score, scores)
 
 	def level(
 		self, accumulator: str, statistic: float, mode: Literal["calibrated", "ville"]
@@ -578,6 +614,7 @@ def calibrate(
 	log: Callable[[str], None] | None = None,
 	input_validation: dict[str, Any] | None = None,
 	shadow: ShadowConfig | None = None,
+	hybrid: HybridConfig | None = None,
 ) -> tuple[Calibration, Array]:
 	"""Build the calibration artifact and the reference windows it scores against.
 
@@ -637,15 +674,11 @@ def calibrate(
 
 	def stream_scores(
 		requests: list[BenignRequest],
-		label: str,
-		embedded: Array | None = None,
+		embedded: Array,
 		stride: int | None = None,
 	) -> list[list[list[float]]]:
 		"""Window scores per account, then per horizon, in order."""
 		streams = account_streams(requests)
-		if embedded is None:
-			report(f"embedding {len(requests):,} {label} requests from {len(streams):,} accounts")
-			embedded = embed(requests, label.replace("-", "_"))
 		rows: dict[str, list[int]] = {}
 		for index, request in enumerate(requests):
 			rows.setdefault(request.account, []).append(index)
@@ -672,7 +705,7 @@ def calibrate(
 	report(f"embedding {len(score_calibration):,} score-calibration requests")
 	null_embedded = embed(score_calibration, "score_calibration")
 	stride = config.null_stride or max(1, size // 4)
-	null_streams = stream_scores(score_calibration, "score-calibration", null_embedded, stride)
+	null_streams = stream_scores(score_calibration, null_embedded, stride)
 	null_scores = sorted(
 		score for account in null_streams for horizon in account for score in horizon
 	)
@@ -703,9 +736,11 @@ def calibrate(
 		ville_thresholds=[math.log(1 / target) for target in config.level_targets],
 		counts={},
 	)
+	report(f"embedding {len(policy_calibration):,} policy-calibration requests")
+	policy_embedded = embed(policy_calibration, "policy_calibration")
 	units = [
 		horizon
-		for account in stream_scores(policy_calibration, "policy-calibration")
+		for account in stream_scores(policy_calibration, policy_embedded)
 		for horizon in account
 	]
 	# Thresholds are fitted on scored horizons only: an unscored horizon has statistic 0 and
@@ -793,6 +828,18 @@ def calibrate(
 			seed=config.seed,
 			distinct_prompts=config.distinct_prompts,
 		)
+	if hybrid is not None:
+		report("fitting hybrid MMD screen and replaying confirmation")
+		calibration.hybrid = _fit_hybrid(
+			calibration,
+			scorer,
+			hybrid,
+			score_calibration,
+			null_embedded,
+			policy_calibration,
+			policy_embedded,
+			capped,
+		)
 	calibration.encoder = encoder.identity()
 	calibration.sha256 = {
 		"fitting": requests_sha256(fitting),
@@ -800,6 +847,131 @@ def calibrate(
 		"policy_calibration": requests_sha256(policy_calibration),
 	}
 	return calibration, references
+
+
+def rank(score: float, scores: list[float]) -> float:
+	return (1 + len(scores) - int(np.searchsorted(scores, score, side="left"))) / (len(scores) + 1)
+
+
+def _fit_hybrid(
+	calibration: Calibration,
+	scorer: WindowScorer,
+	settings: HybridConfig,
+	screen_requests: list[BenignRequest],
+	screen_embeddings: Array,
+	policy_requests: list[BenignRequest],
+	policy_embeddings: Array,
+	capped: list[bool],
+) -> HybridCalibration:
+	config = calibration.config
+	screen = MMDScreen(scorer, settings.features_per_scale, config.seed)
+
+	profile = settings.layout(scorer.window_size)
+	if profile.seconds and any(r.time is None for r in (*screen_requests, *policy_requests)):
+		raise ValueError("time-based screening needs request times")
+	scorers = confirmation_scorers(scorer, profile)
+
+	def looks(
+		requests: list[BenignRequest], embeddings: Array, members: list[int]
+	) -> Iterable[tuple[int, dict[int, float]]]:
+		state = None
+		for count, index in enumerate(members, 1):
+			now = requests[index].time
+			state, scores = screen.observe(
+				embeddings[index], state, now or 0, profile, settings.min_requests
+			)
+			if scores:
+				yield count, scores
+
+	screen_units = horizon_indices(screen_requests, config.horizon_seconds, config.horizon_attempts)
+	# Equalize scale-specific typical maxima before fitting a single joint cutoff.
+	peaks_by_unit = []
+	for members in screen_units:
+		unit: dict[int, float] = {}
+		for _, scores in looks(screen_requests, screen_embeddings, members):
+			for width, value in scores.items():
+				unit[width] = max(value, unit.get(width, 0.0))
+		if unit:
+			peaks_by_unit.append(unit)
+	if not peaks_by_unit:
+		raise ValueError("hybrid calibration has no benign horizon long enough to screen")
+	normalizers = {}
+	if len(profile.widths) > 1:
+		for width in profile.widths:
+			sample = [unit[width] for unit in peaks_by_unit if width in unit]
+			if not sample:
+				raise ValueError(f"no benign calibration data for scale {width}")
+			normalizers[width] = max(1e-12, float(np.median(sample)))
+	maxima = [
+		max(value / normalizers.get(width, 1.0) for width, value in unit.items())
+		for unit in peaks_by_unit
+	]
+	threshold, rate = fit_threshold(maxima, settings.flag_rate)
+	extra_nulls: dict[int, list[float]] = {}
+	for size, exact in scorers.items():
+		if size == scorer.window_size:
+			continue
+		null = []
+		for members in screen_units:
+			for window in complete_windows(
+				len(members), size, config.null_stride or max(1, size // 4)
+			):
+				indices = members[window.start : window.stop]
+				keys = (
+					[screen_requests[i].text for i in indices] if config.distinct_prompts else None
+				)
+				null.append(exact.score(screen_embeddings[indices], keys))
+		if not null:
+			raise ValueError(f"no exact calibration windows of size {size}")
+		extra_nulls[size] = sorted(null)
+	peaks: dict[str, list[float]] = {name: [] for name in config.accumulators}
+	promoted = scored = 0
+	for members in horizon_indices(
+		policy_requests, config.horizon_seconds, config.horizon_attempts
+	):
+		account = policy_requests[members[0]].account
+		start = None
+		size = profile.exact
+		if screen.audit(account, settings.audit_rate):
+			start = 0
+		else:
+			for count, scores in looks(policy_requests, policy_embeddings, members):
+				scale, value = strongest(scores, normalizers)
+				if value > threshold:
+					size = profile.confirmation(scale)
+					start = max(0, count - size) if settings.buffered else count
+					break
+		confirmed = members[start:] if start is not None else []
+		promoted += start is not None
+		scored += len(confirmed) >= size
+		p_values = []
+		for window in complete_windows(len(confirmed), size):
+			indices = confirmed[window.start : window.stop]
+			keys = [policy_requests[i].text for i in indices] if config.distinct_prompts else None
+			score = scorers[size].score(policy_embeddings[indices], keys)
+			null_scores = extra_nulls.get(size, calibration.calibration_scores)
+			p_values.append(rank(score, null_scores))
+		for name, spec in config.accumulators.items():
+			statistic = peak = 0.0
+			for p in p_values:
+				statistic = spec.update(statistic, p)
+				peak = max(peak, statistic)
+			peaks[name].append(peak)
+	return HybridCalibration(
+		version="rff-windows-v2",
+		normalizers=normalizers,
+		extra_nulls=extra_nulls,
+		settings=settings,
+		threshold=threshold,
+		screen_units=len(maxima),
+		screen_flag_rate=rate,
+		confirmation_thresholds={
+			name: nested_thresholds(values, config.level_targets, capped)
+			for name, values in peaks.items()
+		},
+		policy_promoted_horizons=promoted,
+		policy_scored_horizons=scored,
+	)
 
 
 def _calibrate_aggregate(

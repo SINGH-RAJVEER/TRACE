@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 	calibration_dir: Path = Field(
 		default=Path("artifacts/harness"), alias="HARNESS_CALIBRATION_DIR"
 	)
-	policy: Literal["mmd", "allow", "quota", "quota_tokens", "rate", "path"] = Field(
+	policy: Literal["mmd", "hybrid-mmd", "allow", "quota", "quota_tokens", "rate", "path"] = Field(
 		default="mmd", alias="HARNESS_POLICY"
 	)
 	path_calibration: Path | None = Field(default=None, alias="HARNESS_PATH_CALIBRATION")
@@ -257,7 +257,7 @@ class Settings(BaseSettings):
 				"by the server, so no teacher usage count describes it"
 			)
 		if (
-			self.policy == "mmd"
+			self.policy in {"mmd", "hybrid-mmd"}
 			and self.l4_action == "deceive"
 			and (self.policy_version == "legacy-v1")
 		):

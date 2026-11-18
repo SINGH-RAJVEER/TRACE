@@ -41,6 +41,7 @@ from typing import Any, Literal, Protocol
 
 import numpy as np
 
+from harness.hybrid import ScreenState
 from harness.mmd import Array
 from harness.path_runtime import CampaignState
 from harness.pow import Challenge
@@ -62,6 +63,9 @@ class AccountState:
 	last_release: float = -math.inf
 	recent: deque[float] = field(default_factory=deque)
 	path: CampaignState | None = None
+	screen: ScreenState | None = None
+	confirmation: Literal["flag", "audit"] | None = None
+	screen_scale: int = 0
 
 
 @dataclass(frozen=True)
@@ -676,6 +680,19 @@ def _encode_state(state: AccountState) -> str:
 			# same as an uninterrupted one.
 			"buffer": [_array(row) for row in state.buffer],
 			"buffer_digests": state.buffer_digests,
+			**(
+				{
+					"screen": {
+						"count": state.screen.count,
+						"total": _array(state.screen.total),
+						"history": [(t, _array(x)) for t, x in state.screen.history],
+					}
+				}
+				if state.screen is not None
+				else {}
+			),
+			**({"confirmation": state.confirmation} if state.confirmation is not None else {}),
+			"screen_scale": state.screen_scale,
 			"last_release": state.last_release,
 			"recent": list(state.recent),
 			**({"path": state.path.model_dump(mode="json")} if state.path is not None else {}),
@@ -697,6 +714,18 @@ def _decode_state(text: str) -> AccountState:
 		last_release=data["last_release"],
 		recent=deque(data["recent"]),
 		path=CampaignState.model_validate(data["path"]) if "path" in data else None,
+		screen=ScreenState(
+			np.frombuffer(base64.b64decode(data["screen"]["total"]), dtype=np.float64),
+			data["screen"]["count"],
+			[
+				(t, np.frombuffer(base64.b64decode(x), dtype=np.float64))
+				for t, x in data["screen"].get("history", [])
+			],
+		)
+		if "screen" in data
+		else None,
+		confirmation=data.get("confirmation"),
+		screen_scale=data.get("screen_scale", 0),
 	)
 
 

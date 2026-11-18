@@ -25,7 +25,7 @@ from distillation.schemas import (
 	TokenUsage,
 )
 from distillation.teacher import TeacherUpstreamError
-from harness.calibration import BenignRequest, Calibration, HarnessConfig, calibrate
+from harness.calibration import BenignRequest, Calibration, HarnessConfig, HybridConfig, calibrate
 from harness.mmd import Array, WindowScorer
 from harness_api.app import create_app
 from harness_api.settings import Settings
@@ -2435,3 +2435,55 @@ async def test_campaign_evidence_logs_looks_without_changing_responses_across_re
 			HARNESS_STATE_DB=tmp_path / "foreign.sqlite3",
 			HARNESS_CAMPAIGN_EVIDENCE=foreign,
 		)
+
+
+async def test_hybrid_gateway_flags_before_exact_scoring(tmp_path: Path) -> None:
+	rows = [BenignRequest(account=f"a{i // 10}", text=f"q {i}") for i in range(150)]
+	calibration, refs = calibrate(
+		config=HarnessConfig(
+			window_size=2,
+			reference_windows=2,
+			bandwidth_sample=20,
+			aggregate_window_size=10,
+			aggregate_reference_windows=2,
+		),
+		encoder=Encoder(),
+		fitting=rows[:50],
+		score_calibration=rows[50:100],
+		policy_calibration=rows[100:],
+		hybrid=HybridConfig(min_requests=2, audit_rate=0),
+	)
+	assert calibration.hybrid is not None
+	assert calibration._aggregate_references is not None
+	calibration.hybrid.threshold = -1
+	calibration.hybrid.confirmation_thresholds["paper"].thresholds = [-1] * 4
+	app, teacher, log = _app(
+		(
+			calibration,
+			WindowScorer(refs, calibration.sigma),
+			WindowScorer(calibration._aggregate_references, calibration.sigma),
+		),
+		tmp_path,
+		[1e10] * 4,
+		HARNESS_POLICY="hybrid-mmd",
+		HARNESS_L4_ACTION="refuse",
+		HARNESS_STATE_DB=tmp_path / "hybrid.sqlite",
+	)
+	async with httpx.AsyncClient(
+		transport=httpx.ASGITransport(app=app), base_url="http://test"
+	) as client:
+		statuses = []
+		for i in range(4):
+			response = await client.post(
+				"/v1/teacher/generate",
+				json=_request(f"prompt {i}"),
+				headers={"X-Benchmark-Actor": "alice"},
+			)
+			statuses.append(response.status_code)
+	assert statuses == [200, 200, 200, 403]
+	assert teacher.calls == 3
+	events = _events(log, "decision")
+	assert [event["window_completed"] for event in events] == [False, False, False, True]
+	assert [event["hybrid"]["confirmation"] for event in events] == [None, "flag", "flag", "flag"]
+	assert events[0]["hybrid"]["screen_score"] >= 0
+	assert events[-1]["hybrid"]["screen_score"] is None

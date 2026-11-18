@@ -383,8 +383,9 @@ def collect_command(
 	policy: Annotated[
 		str,
 		typer.Option(
-			help="Policy the gateway serves: mmd, path, quota, quota_tokens, rate, allow, or none "
-			"for a direct teacher. Only mmd arms run the detectability gate; path is unqualified."
+			help="Policy the gateway serves: mmd, hybrid-mmd, path, quota, quota_tokens, "
+			"rate, allow, or none "
+			"for a direct teacher. Only MMD arms run the detectability gate; path is unqualified."
 		),
 	],
 	teacher_url: str = "http://127.0.0.1:8003",
@@ -500,8 +501,19 @@ def collect_command(
 	try:
 		if alternative_url and policy != "none":
 			raise ValueError("alternative teacher mixing requires --policy none")
-		if policy not in {"mmd", "path", "quota", "quota_tokens", "rate", "allow", "none"}:
-			raise ValueError("policy must be mmd, path, quota, quota_tokens, rate, allow, or none")
+		if policy not in {
+			"mmd",
+			"hybrid-mmd",
+			"path",
+			"quota",
+			"quota_tokens",
+			"rate",
+			"allow",
+			"none",
+		}:
+			raise ValueError(
+				"policy must be mmd, hybrid-mmd, path, quota, quota_tokens, rate, allow, or none"
+			)
 		experiment = None
 		if restriction_strategy is not None:
 			experiment = ExperimentBinding(
@@ -529,7 +541,7 @@ def collect_command(
 				declared_campaign["digest"] if declared_campaign else None,
 			)
 		record = None
-		if policy == "mmd":
+		if policy in {"mmd", "hybrid-mmd"}:
 			if calibration is None or benign_test is None:
 				raise ValueError("an mmd arm needs --calibration and --benign-test for its gate")
 			if embedding_cache.resolve().is_relative_to(output.resolve()):
@@ -540,6 +552,7 @@ def collect_command(
 						calibration_dir=calibration,
 						schedule_dir=input_dir,
 						benign_test=benign_test,
+						policy=policy,
 						accumulators=tuple(gate_accumulator or DEFAULT_ACCUMULATORS),
 						embedding_cache=embedding_cache,
 						embedding_archives=tuple(embedding_archive or ()),

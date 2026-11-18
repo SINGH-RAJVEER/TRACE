@@ -181,19 +181,24 @@ def _read_requests(path: Path) -> list[BenignRequest]:
 		return [BenignRequest.model_validate_json(line) for line in source if line.strip()]
 
 
-def _horizons(decisions: Path) -> list[tuple[str, int, int]]:
+def _horizons(decisions: Path) -> list[tuple[str, int, int, bool]]:
 	"""Each account horizon's account, peak level and attempts."""
-	horizons: list[tuple[str, int, int]] = []
+	horizons: list[tuple[str, int, int, bool]] = []
 	current: dict[str, int] = {}
 	with decisions.open(encoding="utf-8") as source:
 		for line in source:
 			record = json.loads(line)
 			if record["attempt"] == 1:
 				current[record["account"]] = len(horizons)
-				horizons.append((record["account"], 0, 0))
+				horizons.append((record["account"], 0, 0, False))
 			index = current[record["account"]]
-			account, peak, _ = horizons[index]
-			horizons[index] = (account, max(peak, record["level"]), record["attempt"])
+			account, peak, _, complete = horizons[index]
+			horizons[index] = (
+				account,
+				max(peak, record["level"]),
+				record["attempt"],
+				complete or record["window_completed"],
+			)
 	return horizons
 
 
@@ -207,6 +212,7 @@ def detectability(
 	schedule_dir: Path,
 	benign_test: Path,
 	accumulators: tuple[str, ...] = DEFAULT_ACCUMULATORS,
+	policy: str = "mmd",
 	encoder: Encoder | None = None,
 	embedding_cache: Path = DEFAULT_EMBEDDING_CACHE,
 	embedding_archives: tuple[Path, ...] = (),
@@ -214,11 +220,13 @@ def detectability(
 	"""Replay the attacker and held-out benign accounts under each declared MMD arm.
 
 	An arm escalates the attacker when the attacker's highest horizon peak is above L0 and
-	fewer than `level_targets[0]` of the scored benign horizons reach that level. Every
-	defense is compared on scored horizons, the population its thresholds were fitted on.
+	fewer than the first level target of benign horizons reach that level. Use the
+	population the thresholds were fitted on, all horizons for hybrid, scored for MMD.
 	Decisions are written to a temporary directory and discarded. The returned report is
 	deterministic for the same inputs, so a resumed campaign reproduces its contract.
 	"""
+	if policy not in {"mmd", "hybrid-mmd"}:
+		raise ValueError("gate needs an MMD policy")
 	if not accumulators:
 		raise ValueError("declare at least one MMD accumulator for the detectability gate")
 	cache = embedding_cache.resolve()
@@ -247,14 +255,19 @@ def detectability(
 	with tempfile.TemporaryDirectory(prefix="detectability-") as scratch:
 		for accumulator in accumulators:
 			arms[accumulator] = _arm(
-				calibration, scorer, cached, attack, benign, accumulator, Path(scratch)
+				calibration, scorer, cached, attack, benign, accumulator, Path(scratch), policy
 			)
 	for result in arms.values():
 		peak = result["attacker_peak"]
 		scored = result["benign_scored_peaks"]
-		rate = sum(level >= peak for level in scored) / len(scored) if peak and scored else 1.0
+		population = result.pop("benign_peaks") if policy == "hybrid-mmd" else scored
+		rate = (
+			sum(level >= peak for level in population) / len(population)
+			if peak and population
+			else 1.0
+		)
 		result["benign_rate_at_attacker_peak"] = rate
-		result["escalates_beyond_benign"] = bool(peak) and bool(scored) and rate < target
+		result["escalates_beyond_benign"] = bool(peak) and bool(population) and rate < target
 		result["benign"] = {
 			"horizons": result.pop("benign_horizons"),
 			"scored_horizons": len(scored),
@@ -264,6 +277,7 @@ def detectability(
 	detected = any(result["escalates_beyond_benign"] for result in arms.values())
 	return {
 		"version": GATE_VERSION,
+		**({"policy": policy, "population": "all horizons"} if policy == "hybrid-mmd" else {}),
 		"purpose": "go/no-go check before a protected campaign; not evidence of effectiveness",
 		"calibration_sha256": _sha256(calibration_dir / "calibration.json"),
 		# The form the gateway logs with every decision, for matching against a decision log.
@@ -292,6 +306,7 @@ def _arm(
 	benign: list[BenignRequest],
 	accumulator: str,
 	scratch: Path,
+	policy: str,
 ) -> dict[str, Any]:
 	peaks: dict[str, dict[str, Any]] = {}
 	for name, requests in (("attacker", attack), ("benign", benign)):
@@ -301,13 +316,13 @@ def _arm(
 			scorer=scorer,
 			requests=requests,
 			output=output,
-			policy="mmd",
+			policy=policy,
 			accumulator=accumulator,
 			encoder=encoder,
 		)
 		peaks[name] = {"horizons": _horizons(output)}
 	by_account: dict[str, int] = defaultdict(int)
-	for account, peak, _ in peaks["attacker"]["horizons"]:
+	for account, peak, _, _ in peaks["attacker"]["horizons"]:
 		by_account[account] = max(by_account[account], peak)
 	size = calibration.config.window_size
 	benign_horizons = peaks["benign"]["horizons"]
@@ -316,7 +331,16 @@ def _arm(
 		"attacker_peak_by_account": dict(sorted(by_account.items())),
 		"attacker_horizons": len(peaks["attacker"]["horizons"]),
 		"benign_horizons": len(benign_horizons),
-		"benign_scored_peaks": [peak for _, peak, attempts in benign_horizons if attempts >= size],
+		**(
+			{"benign_peaks": [peak for _, peak, _, _ in benign_horizons]}
+			if policy == "hybrid-mmd"
+			else {}
+		),
+		"benign_scored_peaks": (
+			[peak for _, peak, _, complete in benign_horizons if complete]
+			if policy == "hybrid-mmd"
+			else [peak for _, peak, attempts, _ in benign_horizons if attempts >= size]
+		),
 	}
 
 
@@ -344,6 +368,7 @@ def contract_record(record: dict[str, Any]) -> dict[str, Any]:
 	"""The deterministic part of a gate record that binds a campaign contract."""
 	return {
 		"version": record["version"],
+		**({"policy": record["policy"]} if "policy" in record else {}),
 		"calibration_sha256": record["calibration_sha256"],
 		"policy_calibration_sha256": record["policy_calibration_sha256"],
 		"schedule_sha256": record["schedule_sha256"],

@@ -13,6 +13,7 @@ import typer
 from harness.calibration import (
 	BenignRequest,
 	HarnessConfig,
+	HybridConfig,
 	calibrate,
 	load_calibration,
 	load_shadow,
@@ -138,6 +139,13 @@ def calibrate_command(
 	] = False,
 	shadow_target: Annotated[float, typer.Option(min=0.0, max=1.0)] = 0.05,
 	shadow_cells: Annotated[int, typer.Option(min=2)] = 128,
+	hybrid: Annotated[bool, typer.Option(help="Fit the experimental hybrid MMD policy.")] = False,
+	hybrid_profile: str | None = None,
+	hybrid_buffered: bool = False,
+	hybrid_features_per_scale: Annotated[int, typer.Option(min=1)] = 64,
+	hybrid_min_requests: Annotated[int, typer.Option(min=1)] = 8,
+	hybrid_flag_rate: float = 0.05,
+	hybrid_audit_rate: Annotated[float, typer.Option(min=0.0, max=1.0)] = 0.01,
 	embeddings: Annotated[
 		Path | None,
 		typer.Option(
@@ -206,6 +214,16 @@ def calibrate_command(
 		log=lambda message: typer.echo(f"calibrate: {message}", err=True),
 		input_validation=validation,
 		shadow=ShadowConfig(target=shadow_target, cells=shadow_cells) if shadow else None,
+		hybrid=HybridConfig(
+			profile=hybrid_profile,
+			buffered=hybrid_buffered,
+			features_per_scale=hybrid_features_per_scale,
+			min_requests=hybrid_min_requests,
+			flag_rate=hybrid_flag_rate,
+			audit_rate=hybrid_audit_rate,
+		)
+		if hybrid or hybrid_profile or hybrid_buffered
+		else None,
 	)
 	calibration.input_validation = validation
 	save_calibration(output_dir, calibration, references)
@@ -219,6 +237,7 @@ def calibrate_command(
 				"baselines": {
 					name: value.model_dump() for name, value in calibration.baselines.items()
 				},
+				**({"hybrid": calibration.hybrid.model_dump()} if calibration.hybrid else {}),
 				"output_dir": str(output_dir),
 			},
 			indent="\t",
@@ -231,7 +250,7 @@ def replay_command(
 	calibration_dir: Annotated[Path, typer.Option("--calibration", exists=True, file_okay=False)],
 	requests: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
 	output: Annotated[Path, typer.Option(dir_okay=False)],
-	policy: Annotated[str, typer.Option(help="allow, quota, rate, or mmd")] = "mmd",
+	policy: Annotated[str, typer.Option(help="allow, quota, rate, mmd, or hybrid-mmd")] = "mmd",
 	accumulator: str = "paper",
 	thresholds: Annotated[str, typer.Option(help="calibrated or ville")] = "calibrated",
 	l4_action: Annotated[str, typer.Option(help="refuse or deceive")] = "refuse",
@@ -240,6 +259,7 @@ def replay_command(
 		str, typer.Option(help="graduated, or direct for the L4-only blocking ablation")
 	] = "graduated",
 	device: str | None = None,
+	embeddings: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
 ) -> None:
 	"""Replay a request file through one policy and summarize how far each account escalated.
 
@@ -248,8 +268,6 @@ def replay_command(
 	L4 refuses by default. With --l4-action deceive it answers with keyed noise, keyed by
 	HARNESS_DECEPTION_KEY or the server's key file, or by a key for this run only.
 	"""
-	from harness.encoder import BGEEncoder
-
 	if thresholds not in {"calibrated", "ville"}:
 		raise typer.BadParameter("thresholds must be calibrated or ville")
 	mode: Literal["calibrated", "ville"] = "ville" if thresholds == "ville" else "calibrated"
@@ -268,7 +286,7 @@ def replay_command(
 		policy=policy,
 		accumulator=accumulator,
 		thresholds=mode,
-		encoder=BGEEncoder(device=device) if policy == "mmd" else None,
+		encoder=make_encoder(embeddings, device) if policy in {"mmd", "hybrid-mmd"} else None,
 		l4_action=action,
 		deception_rate=deception_rate,
 		deception_key=deception_key(required=False) if action == "deceive" else None,

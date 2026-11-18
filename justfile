@@ -137,3 +137,7 @@ development-grid-match output result:
 # Bounded offline corroboration only; does not alter enforcement or fusion weights.
 link-accounts requests output:
 	uv run --frozen harness link-accounts --requests "$1" --output "$2"
+
+# Explicit stages. Only live and students start teacher or training work.
+hybrid-study stage root *args:
+	uv run --frozen --extra embed --extra eval python -m distillation.hybrid_study "$@"

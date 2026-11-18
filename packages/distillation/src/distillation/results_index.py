@@ -154,7 +154,7 @@ def _arm_settings(directory: Path, arm: str, calibration: Path | None) -> dict[s
 	)
 	return {
 		"policy": policy,
-		"accumulator": accumulator if policy == "mmd" else None,
+		"accumulator": accumulator if policy in {"mmd", "hybrid-mmd"} else None,
 		"calibration_sha256": _sha256(calibration) if calibration and policy != "none" else None,
 		"policy_revision": _policy_revision(directory / "decisions.jsonl"),
 	}

@@ -26,6 +26,33 @@ The [offline MMD audit](../readings/v4/README.md) reproduced the frozen v3 calib
 
 The opt-in `gateway-clients-v5` workload uses the five source-family roles described in [evaluation](evaluation.md). `harness calibrate` requires a passing `--validation-report` whose detector-input hashes match the reference-fit, score-calibration, and policy-development files. `--allow-invalid-workload` permits a diagnostic calibration when validation is missing or fails; the artifact records the override and its adequacy verdict fails. The legacy input format remains valid without a report. The optional `--mixture-control-required` gate is independent of source validation. These checks do not establish population false-positive control.
 
+## Hybrid MMD
+
+Fit with `harness calibrate --hybrid` and the usual three benign inputs. Select `harness replay --policy hybrid-mmd` or serve with `HARNESS_POLICY=hybrid-mmd`, `HARNESS_CALIBRATION_DIR` pointing to that artifact, and synchronous scoring with calibrated thresholds. Use a separate SQLite file when comparing policies. The same artifact also contains the original thresholds for `--policy mmd` and `HARNESS_POLICY=mmd`.
+
+In the default expanding profile, the screen reports an approximate squared MMD to the pooled benign reference mean after each request until promotion. It uses seeded random Fourier features for the existing RBF mixture and keeps a feature sum and count. The score includes repeat requests. With `--hybrid-min-requests` (default 8), promotion requires a strict cutoff crossing at or after that request. By default, a flagged account starts its first exact window on the following request. A stable, account-hashed audit sample (`--hybrid-audit-rate`, default 0.01) starts exact scoring at request one. Exact windows use the existing scorer, repeat handling and accumulator. A screen flag only changes which scorer runs. Account state, including the partial screen or confirmation window, follows the existing storage and horizon reset rules.
+
+Calibration fits the screen cutoff to the maximum eligible score per benign score-calibration horizon, using `--hybrid-flag-rate` (default 0.05), and replays promotion and exact windows on the separate policy-calibration role. Its escalation fit includes all policy-calibration horizons, including those that never complete an exact window. The artifact records the achieved screen flag rate, promoted and scored horizon counts, and hybrid level thresholds. For fixed confirmation sizes, the original window null supplies the confirmation rank used by the accumulator. The replay fit accounts empirically for selection and repeated looks. Ville thresholds are unavailable for this mode.
+
+The replay rows and private gateway decision logs include the screen score when computed and the confirmation reason when promoted. Replay also counts flags, audits and horizons that completed exact scoring. Compare both policies on the same held-out inputs using escalation rates over all horizons, attempts to escalation, completed exact windows, and measured runtime. Both policies still embed admitted prompts, and the aggregate monitor has its own scoring path. The hybrid artifact records `qualified: false`. Its development fit alone establishes neither live false-alarm rates nor effectiveness.
+
+### Screening and confirmation profiles
+
+Use `--hybrid-profile NAME` with the matching `--window-size` for exact scoring. These options also drive the [hybrid comparison](evaluation.md#hybrid-mmd-comparison). All profiles stop screening at the first promotion and use non-overlapping exact windows until the account horizon resets.
+
+| Name | Approximate screen | Exact size |
+|---|---|---|
+| H1, H2, H3 | Expanding prefix, eligible from request 8 by default | 10, 25, 50 respectively |
+| S20 | Most recent 20 requests, evaluated every request once full | 20 |
+| H4 | Most recent 20, evaluated every 5 requests from request 20 | 20 |
+| H5 | Most recent 50, evaluated every 10 requests from request 50 | 25 |
+| H6 | Last 10, 25, 50 and 100, each evaluated once full on every request | Configure 50. The triggering scale selects 10, 25, 50 or 50 respectively. |
+| T5, T60, T1440 | Events in the last 5, 60 or 1,440 minutes, excluding the left endpoint, at least 8 events by default | 25 |
+
+H6 divides each scale's squared distance by the median of its benign per-horizon maxima. One joint cutoff is fitted on the maximum across all eligible scales and times in each horizon. The largest normalized crossing selects the confirmation size, with shorter scales first on a tie. Smaller exact sizes use prefixes of each reference window with their own empirical score distributions. An audited account uses the nominal exact size immediately. T1440 is an expanding-screen control under the default 24-hour horizon. Time-based screens retain projected features within the time window up to the attempt cap. Their memory and SQLite costs can be substantial.
+
+With `--hybrid-buffered`, confirmation includes the triggering request and up to one exact window's worth of the most recent requests in total. It waits for the remaining requests when the buffer is short. A full buffer can produce a decision on the trigger itself. Fresh and buffered modes fit separate escalation thresholds by replaying their own selection procedure on policy-calibration traffic. A screen crossing alone never raises the enforcement level. In hybrid mode the gate uses all benign horizons, while scored-only diagnostics count horizons that actually completed an exact window. The ordinary MMD adequacy verdict concerns the fixed-size baseline. It does not qualify the hybrid detector.
+
 ## Shadow scorers
 
 The shadow scorers are telemetry only. They never set a level, an action, a response, or a budget, and they have no thresholds. Raw request and token accounting is unchanged. They address two findings of the [audit](../readings/v4/analysis/REPORT.md): the pooled upper-tail MMD ranks broad extraction as ordinary, and topic-sorting the same prompts evades every fixed-window variant.

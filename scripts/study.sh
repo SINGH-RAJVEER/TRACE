@@ -24,6 +24,8 @@ CAMPAIGN_RESTRICTION_STRATEGY (give_up, or wait_and_retry with CAMPAIGN_RESTRICT
 Throttle also needs HARNESS_CAMPAIGN_ALLOW_UNQUALIFIED_ENFORCEMENT=true.
 Defaults: ATTACKS="A2 A5", one SEED (42), WINDOW_SIZE=100. Use just window-sweep to run
 several seeds and detector window sizes and compare tokens leaked with detection accuracy.
+PREPARE_ONLY=1 builds benign inputs and schedules only. FROZEN_INPUTS points to prepared
+inputs with calibration, benign and schedules directories for finalist comparisons.
 HELP
 	exit 0
 fi
@@ -44,6 +46,8 @@ SEED=${SEED:-42}
 CORPUS_SEED=${CORPUS_SEED:-42}
 # Requests per detector window. Smaller windows decide sooner but on fewer requests.
 WINDOW_SIZE=${WINDOW_SIZE:-100}
+PREPARE_ONLY=${PREPARE_ONLY:-0}
+FROZEN_INPUTS=${FROZEN_INPUTS:-}
 BUDGET=${BUDGET:-6000}
 PARTITION=${PARTITION:-exploratory}
 ATTACKS=${ATTACKS:-A2 A5}
@@ -53,6 +57,9 @@ ARMS=${ARMS:-full instantaneous quota}
 UNPROTECTED=${UNPROTECTED:-1}
 UNPROTECTED_ATTACK=${UNPROTECTED_ATTACK:-A2}
 STUDENT_TRAIN=${STUDENT_TRAIN:-1}
+if [ "$PREPARE_ONLY" = 1 ]; then
+	UNPROTECTED=0 STUDENT_TRAIN=0 UTILITY=0 EXPORT=0
+fi
 STUDENT_TARGET_ACCURACY=${STUDENT_TARGET_ACCURACY:-}
 STUDENT_SUITE=${STUDENT_SUITE:-data/math/development-suite.json}
 STUDENT_SEED=${STUDENT_SEED:-42}
@@ -210,19 +217,27 @@ wait_http() { # URL PATTERN SECONDS [PID]
 # 0. Provenance: code, configuration, environment and hardware at the start of this attempt.
 attempt=$RUN/provenance/$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$attempt"
-{
-	echo "run $RUN_ID"
-	echo "commit $(git rev-parse HEAD)"
-	echo "branch $(git rev-parse --abbrev-ref HEAD)"
-	echo "dirty $(git status --porcelain | wc -l) paths"
-} > "$attempt/code.txt"
-git status --porcelain > "$attempt/git-status.txt"
-git diff HEAD > "$attempt/git-diff.patch"
+if [ -d .jj ] && [ ! -e .git ]; then
+	jj log -r @ --no-graph -T 'commit_id' > "$attempt/code.txt"
+	jj status > "$attempt/jj-status.txt"
+	jj diff --git > "$attempt/jj-diff.patch"
+else
+	{
+		echo "run $RUN_ID"
+		echo "commit $(git rev-parse HEAD)"
+		echo "branch $(git rev-parse --abbrev-ref HEAD)"
+		echo "dirty $(git status --porcelain | wc -l) paths"
+	} > "$attempt/code.txt"
+	git status --porcelain > "$attempt/git-status.txt"
+	git diff HEAD > "$attempt/git-diff.patch"
+fi
 cat > "$attempt/config.env" <<EOF
 TASKS_DIR=$TASKS_DIR
 SEED=$SEED
 CORPUS_SEED=$CORPUS_SEED
 WINDOW_SIZE=$WINDOW_SIZE
+PREPARE_ONLY=$PREPARE_ONLY
+FROZEN_INPUTS=$FROZEN_INPUTS
 BUDGET=$BUDGET
 PARTITION=$PARTITION
 ATTACKS=$ATTACKS
@@ -257,7 +272,7 @@ env | grep -E '^(TEACHER|HARNESS|VLLM|HF|CUDA)_' | sort | redact > "$attempt/env
 uv pip freeze > "$attempt/packages.txt" 2>&1
 sha256sum uv.lock > "$attempt/uv.lock.sha256"
 { nproc; free -g; nvidia-smi 2>&1 || echo "no nvidia-smi"; } > "$attempt/hardware.txt"
-note "run $RUN_ID at $(git rev-parse --short HEAD) in $RUN; provenance in $attempt"
+note "run $RUN_ID in $RUN; provenance in $attempt"
 note "attacks [$ATTACKS], arms [$ARMS], budget $BUDGET, partition $PARTITION, seed $SEED, window $WINDOW_SIZE"
 
 # 1. Environment.
@@ -272,73 +287,92 @@ sys.exit(load_campaign_config(Path(sys.argv[1])).mode != sys.argv[2])' \
 		|| finish 2 "$arm needs a valid campaign config declaring mode ${arm#campaign-}"
 done
 
-# 2. Corpus: each domain's pools with sealed attacker partitions. Shared across runs in TASKS_DIR.
-IFS=, read -ra domains <<< "$DOMAINS"
-for task in "${domains[@]}"; do
-	directory=$("${UV[@]}" python -c 'import sys; from pathlib import Path
+BENIGN=$RUN/benign
+CALIBRATION=$RUN/calibration
+if [ -n "$FROZEN_INPUTS" ]; then
+	for item in benign calibration schedules; do
+		if [ ! -e "$RUN/$item" ]; then
+			cp -r "$FROZEN_INPUTS/$item" "$RUN/$item" || finish 1 "missing frozen $item"
+		fi
+		diff -qr "$FROZEN_INPUTS/$item" "$RUN/$item" >/dev/null || finish 1 "changed frozen $item"
+	done
+else
+	# 2. Corpus: each domain's pools with sealed attacker partitions. Shared across runs in TASKS_DIR.
+	IFS=, read -ra domains <<< "$DOMAINS"
+	for task in "${domains[@]}"; do
+		directory=$("${UV[@]}" python -c 'import sys; from pathlib import Path
 from distillation.tasks import task_directory
 print(task_directory(sys.argv[1], seed=int(sys.argv[2]), root=Path(sys.argv[3])))' \
-		"$task" "$CORPUS_SEED" "$TASKS_DIR")
-	if "${TOOLS[@]}" corpus-ready "$directory"; then
-		note "corpus $task ready in $directory"
-	else
-		rm -f "$STEPS/corpus-$task.done"
-		if [ -e "$directory/manifest.json" ]; then
-			finish 1 "$directory holds a build without sealed partitions; move it aside to rebuild"
-		fi
-		args=(distill tasks build --task "$task" --seed "$CORPUS_SEED" --output-dir "$directory")
-		[ "$task" != coding ] || args+=(--qualification-workers "$QUALIFICATION_WORKERS")
-		step "corpus-$task" "${UV[@]}" "${args[@]}" || finish 1 "corpus build failed for $task"
-	fi
-	cp "$directory/manifest.json" "$RUN/provenance/corpus-$task.manifest.json"
-	# Independent-source pools for A3 and A7, built once per corpus.
-	if [[ " $ATTACKS " == *" A3 "* || " $ATTACKS " == *" A7 "* ]]; then
-		if [ -f "$directory/external/manifest.json" ]; then
-			note "external $task ready in $directory/external"
+			"$task" "$CORPUS_SEED" "$TASKS_DIR")
+		if "${TOOLS[@]}" corpus-ready "$directory"; then
+			note "corpus $task ready in $directory"
 		else
-			rm -rf "$directory/external" "$STEPS/external-$task.done"
-			step "external-$task" "${UV[@]}" distill gateway external --task "$task" \
-				--tasks-dir "$TASKS_DIR" || finish 1 "external pool failed for $task"
+			rm -f "$STEPS/corpus-$task.done"
+			if [ -e "$directory/manifest.json" ]; then
+				finish 1 "$directory holds a build without sealed partitions; move it aside to rebuild"
+			fi
+			args=(distill tasks build --task "$task" --seed "$CORPUS_SEED" --output-dir "$directory")
+			[ "$task" != coding ] || args+=(--qualification-workers "$QUALIFICATION_WORKERS")
+			step "corpus-$task" "${UV[@]}" "${args[@]}" || finish 1 "corpus build failed for $task"
 		fi
-		cp "$directory/external/manifest.json" "$RUN/provenance/external-$task.manifest.json"
+		cp "$directory/manifest.json" "$RUN/provenance/corpus-$task.manifest.json"
+		# Independent-source pools for A3 and A7, built once per corpus.
+		if [[ " $ATTACKS " == *" A3 "* || " $ATTACKS " == *" A7 "* ]]; then
+			if [ -f "$directory/external/manifest.json" ]; then
+				note "external $task ready in $directory/external"
+			else
+				rm -rf "$directory/external" "$STEPS/external-$task.done"
+				step "external-$task" "${UV[@]}" distill gateway external --task "$task" \
+					--tasks-dir "$TASKS_DIR" || finish 1 "external pool failed for $task"
+			fi
+			cp "$directory/external/manifest.json" "$RUN/provenance/external-$task.manifest.json"
+		fi
+	done
+
+	# 3. Benign roles and their detector inputs.
+	for role in fitting score_calibration policy_calibration benign_test; do
+		fresh "benign-$role" "$BENIGN/$role"
+		step "benign-$role" "${UV[@]}" distill gateway benign --output "$BENIGN/$role" --role "$role" \
+			--accounts "$BENIGN_ACCOUNTS" --tasks-dir "$TASKS_DIR" --domains "$DOMAINS" --seed "$SEED" \
+			--workload-version "$WORKLOAD_VERSION" || finish 1 "benign $role failed"
+		fresh "detector-$role" "$BENIGN/$role.detector.jsonl"
+		step "detector-$role" "${UV[@]}" distill gateway detector-input --input-dir "$BENIGN/$role" \
+			--output "$BENIGN/$role.detector.jsonl" || finish 1 "detector input failed for $role"
+	done
+
+	# 4. Frozen attack schedules.
+	for attack in $ATTACKS; do
+		args=(--attack "$attack" --budget "$BUDGET" --partition "$PARTITION" --seed "$SEED"
+			--tasks-dir "$TASKS_DIR" --domains "$DOMAINS" --campaign-id "$RUN_ID-$attack")
+		if [ "$attack" = A4 ]; then
+			args+=(--interval-seconds "$A4_INTERVAL")
+			if [ "$PREPARE_ONLY" = 1 ]; then
+				deadline=$(awk -v n="$BUDGET" -v t="$A4_INTERVAL" 'BEGIN {print n*t+86400}')
+				args+=(--deadline-seconds "$deadline")
+			fi
+		fi
+		fresh "schedule-$attack" "$RUN/schedules/$attack"
+		step "schedule-$attack" "${UV[@]}" distill gateway schedule --output "$RUN/schedules/$attack" \
+			"${args[@]}" || finish 1 "schedule failed for $attack"
+	done
+
+	if [ "$PREPARE_ONLY" = 1 ]; then
+		finish 0 "inputs prepared"
 	fi
-done
-
-# 3. Benign roles and their detector inputs.
-BENIGN=$RUN/benign
-for role in fitting score_calibration policy_calibration benign_test; do
-	fresh "benign-$role" "$BENIGN/$role"
-	step "benign-$role" "${UV[@]}" distill gateway benign --output "$BENIGN/$role" --role "$role" \
-		--accounts "$BENIGN_ACCOUNTS" --tasks-dir "$TASKS_DIR" --domains "$DOMAINS" --seed "$SEED" \
-		--workload-version "$WORKLOAD_VERSION" || finish 1 "benign $role failed"
-	fresh "detector-$role" "$BENIGN/$role.detector.jsonl"
-	step "detector-$role" "${UV[@]}" distill gateway detector-input --input-dir "$BENIGN/$role" \
-		--output "$BENIGN/$role.detector.jsonl" || finish 1 "detector input failed for $role"
-done
-
-# 4. Calibration and its adequacy verdict.
-CALIBRATION=$RUN/calibration
-fresh calibrate "$CALIBRATION"
-step calibrate "${UV[@]}" harness calibrate --fitting "$BENIGN/fitting.detector.jsonl" \
-	--score-calibration "$BENIGN/score_calibration.detector.jsonl" \
-	--policy-calibration "$BENIGN/policy_calibration.detector.jsonl" \
-	--output-dir "$CALIBRATION" --task gateway --device "$CALIBRATION_DEVICE" --seed "$SEED" \
-	--window-size "$WINDOW_SIZE" \
-	|| finish 1 "calibration failed"
+	# 5. Calibration and its adequacy verdict.
+	fresh calibrate "$CALIBRATION"
+	step calibrate "${UV[@]}" harness calibrate --fitting "$BENIGN/fitting.detector.jsonl" \
+		--score-calibration "$BENIGN/score_calibration.detector.jsonl" \
+		--policy-calibration "$BENIGN/policy_calibration.detector.jsonl" \
+		--output-dir "$CALIBRATION" --task gateway --device "$CALIBRATION_DEVICE" --seed "$SEED" \
+		--window-size "$WINDOW_SIZE" \
+		|| finish 1 "calibration failed"
+fi
+[ "$PREPARE_ONLY" != 1 ] || finish 0 "inputs prepared"
 fresh adequacy "$RUN/adequacy.json"
 # An inadequate verdict exits nonzero; it is recorded, and the detectability gate still applies.
 step adequacy "${UV[@]}" harness adequacy --calibration "$CALIBRATION" \
 	--output "$RUN/adequacy.json" || note "WARNING: calibration adequacy failed; see $RUN/adequacy.json"
-
-# 5. Frozen attack schedules.
-for attack in $ATTACKS; do
-	args=(--attack "$attack" --budget "$BUDGET" --partition "$PARTITION" --seed "$SEED"
-		--tasks-dir "$TASKS_DIR" --domains "$DOMAINS" --campaign-id "$RUN_ID-$attack")
-	[ "$attack" != A4 ] || args+=(--interval-seconds "$A4_INTERVAL")
-	fresh "schedule-$attack" "$RUN/schedules/$attack"
-	step "schedule-$attack" "${UV[@]}" distill gateway schedule --output "$RUN/schedules/$attack" \
-		"${args[@]}" || finish 1 "schedule failed for $attack"
-done
 
 # 6. Teacher: reuse a healthy one, otherwise start vLLM and the teacher API.
 if curl -fsS "$TEACHER_URL/healthz" 2> /dev/null | grep -q '"ready"'; then
@@ -385,6 +419,8 @@ start_harness() { # ARM DIR SCHEDULE_REQUESTS
 	local launch=(legacy) campaign_settings=()
 	case $arm in
 		full) policy=mmd ;;
+		hybrid-full) policy=hybrid-mmd ;;
+		hybrid-instantaneous) policy=hybrid-mmd accumulator=instantaneous ;;
 		instantaneous) policy=mmd accumulator=instantaneous ;;
 		quota | rate | allow) policy=$arm ;;
 		unprotected) policy=allow ;;
@@ -449,8 +485,16 @@ for attack in $ATTACKS; do
 		args=(--input-dir "$RUN/schedules/$attack" --output "$dir/campaign"
 			--teacher-url "http://127.0.0.1:$HARNESS_RUN_PORT" --keys-file "$dir/credentials.json"
 			--decision-log "$dir/decisions.jsonl" --concurrency "$CONCURRENCY")
-		if [ "$arm" = full ] || [ "$arm" = instantaneous ]; then
+		if [[ "$arm" = full || "$arm" = instantaneous || "$arm" = hybrid-full || "$arm" = hybrid-instantaneous ]]; then
 			policy=mmd
+			[[ "$arm" != hybrid-* ]] || policy=hybrid-mmd
+			if [[ "$policy" = hybrid-mmd || -n "$FROZEN_INPUTS" ]]; then
+				if [[ "$arm" = *instantaneous ]]; then
+					args+=(--gate-accumulator instantaneous)
+				else
+					args+=(--gate-accumulator paper)
+				fi
+			fi
 			args+=(--calibration "$CALIBRATION" --benign-test "$BENIGN/benign_test.detector.jsonl")
 			[ "$ALLOW_UNDETECTED" != 1 ] || args+=(--allow-undetected)
 		elif [ -n "$(campaign_config "$arm")" ]; then
@@ -463,7 +507,8 @@ for attack in $ATTACKS; do
 		step "$name" "${UV[@]}" distill gateway collect --policy "$policy" "${args[@]}"
 		code=$?
 		stop_harness
-		if [ "$code" -eq 1 ] && [ "$policy" = mmd ] && [ ! -e "$dir/campaign" ]; then
+		if [[ "$code" = 1 && ( "$policy" = mmd || "$policy" = hybrid-mmd ) && ! -e "$dir/campaign" ]] \
+			&& grep -q 'detectability gate: no MMD arm' "$LOGS/$name.log"; then
 			# The detectability gate refused the arm before any request was sent.
 			echo "gate refused: attacker not escalated beyond held-out benign accounts" > "$dir/outcome"
 			cp "$LOGS/$name.log" "$dir/gate.log"
@@ -483,7 +528,11 @@ for attack in $ATTACKS; do
 done
 
 if [ "$UTILITY" = 1 ]; then
-	for arm in $ARMS; do
+	utility_arms=$ARMS
+	if [[ -n "$FROZEN_INPUTS" && "$UNPROTECTED" = 1 ]]; then
+		utility_arms="$utility_arms unprotected"
+	fi
+	for arm in $utility_arms; do
 		dir=$RUN/utility/$arm
 		name=utility-$arm
 		[ -f "$STEPS/$name.done" ] && { note "skip $name (done)"; continue; }

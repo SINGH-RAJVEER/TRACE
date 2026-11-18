@@ -10,13 +10,14 @@ import copy
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypedDict
 
 import numpy as np
 
 from harness.calibration import Calibration, HarnessConfig
 from harness.deception import keyed_unit
 from harness.encoder import Encoder
+from harness.hybrid import MMDScreen, Profile, confirmation_scorers, strongest
 from harness.mmd import Array, WindowScorer, distinct
 from harness.path_runtime import CampaignState, RuntimePathCalibration, advance_campaign
 from harness.pow import Challenge, ChallengeBook
@@ -25,6 +26,13 @@ from harness.store import AccountState, MemoryStore, StateStore, Transaction
 
 Action = Literal["serve", "challenge", "refuse"]
 Reason = Literal["attempt_cap", "quota", "rate", "detector", "path_stop"]
+
+
+class HybridDecision(TypedDict):
+	screen_scale: int | None
+	exact_size: int | None
+	screen_score: float | None
+	confirmation: Literal["flag", "audit"] | None
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,7 @@ class Decision:
 	horizon: float = 0.0
 	# What restricted this request; None when nothing did. Telemetry, not shown to the client.
 	reason: Reason | None = None
+	hybrid: HybridDecision | None = None
 
 	@property
 	def path(self) -> dict[str, Any] | None:
@@ -429,6 +438,7 @@ class MMDPolicy(_HorizonPolicy):
 		submit_window: Callable[[ScoreWindow], None] | None = None,
 		store: StateStore | None = None,
 		policy_version: Literal["legacy-v1", "verify-risk-v2"] = "legacy-v1",
+		hybrid: bool = False,
 	) -> None:
 		calibration.require_current_policy()
 		config: HarnessConfig = calibration.config
@@ -447,6 +457,27 @@ class MMDPolicy(_HorizonPolicy):
 			raise ValueError(f"the calibration has no thresholds for {accumulator!r}")
 		if thresholds == "ville" and config.accumulators[accumulator].kind != "e_process":
 			raise ValueError("Ville thresholds apply only to an e_process accumulator")
+		self.hybrid = calibration.hybrid if hybrid else None
+		if hybrid and self.hybrid is None:
+			raise ValueError("hybrid-mmd requires a calibration fitted with --hybrid")
+		if self.hybrid is not None:
+			if thresholds != "calibrated" or submit_window is not None:
+				raise ValueError(
+					"hybrid-mmd requires synchronous scoring and calibrated thresholds"
+				)
+			if accumulator not in self.hybrid.confirmation_thresholds:
+				raise ValueError(f"hybrid calibration has no thresholds for {accumulator!r}")
+		self.profile = (
+			self.hybrid.settings.layout(scorer.window_size)
+			if self.hybrid
+			else Profile(scorer.window_size)
+		)
+		self.exact = confirmation_scorers(scorer, self.profile)
+		self.screen = (
+			MMDScreen(scorer, self.hybrid.settings.features_per_scale, config.seed)
+			if self.hybrid is not None
+			else None
+		)
 		self.calibration = calibration
 		self.scorer = scorer
 		self.accumulator = accumulator
@@ -553,11 +584,55 @@ class MMDPolicy(_HorizonPolicy):
 			if self.encoder is None:
 				raise ValueError("pass an embedding or configure an encoder")
 			embedding = self.encoder.encode([detector_text(self.calibration.config.task, text)])[0]
-		state.buffer.append(np.asarray(embedding, dtype=np.float64))
+		embedding = np.asarray(embedding, dtype=np.float64)
+		screen_score = None
+		if self.screen is not None and self.hybrid is not None and state.confirmation is None:
+			settings = self.hybrid.settings
+			if state.screen is None and self.screen.audit(account, settings.audit_rate):
+				state.confirmation = "audit"
+			else:
+				state.screen, scores = self.screen.observe(
+					embedding, state.screen, now, self.profile, settings.min_requests
+				)
+				if scores:
+					scale, screen_score = strongest(scores, self.hybrid.normalizers)
+					if screen_score > self.hybrid.threshold:
+						state.confirmation = "flag"
+						state.screen_scale = scale
+						state.screen = None
+				elif not self.profile.widths and not self.profile.seconds:
+					delta = state.screen.total / state.screen.count - self.screen.center
+					screen_score = float(delta @ delta)
+				if settings.buffered:
+					keep = self.profile.confirmation(state.screen_scale) - 1
+					if state.confirmation is None:
+						state.buffer.append(embedding)
+						state.buffer_digests.append(request_digest(text))
+					del state.buffer[:-keep]
+					del state.buffer_digests[:-keep]
+				if state.confirmation is None or not settings.buffered:
+					state.last_release = now
+					return Decision(
+						account,
+						state.attempts,
+						state.level,
+						"serve",
+						now,
+						hybrid={
+							"screen_score": screen_score,
+							"confirmation": state.confirmation,
+							"screen_scale": state.screen_scale if state.confirmation else None,
+							"exact_size": self.profile.confirmation(state.screen_scale)
+							if state.confirmation
+							else None,
+						},
+					)
+		exact = self.exact[self.profile.confirmation(state.screen_scale)]
+		state.buffer.append(embedding)
 		state.buffer_digests.append(request_digest(text))
 		p_value: float | None = None
 		witness: tuple[tuple[str, float], ...] = ()
-		completed = len(state.buffer) == self.scorer.window_size
+		completed = len(state.buffer) == exact.window_size
 		if completed:
 			window = np.stack(state.buffer)
 			if self.submit_window is not None:
@@ -592,17 +667,24 @@ class MMDPolicy(_HorizonPolicy):
 					reason="detector" if state.level >= 2 else None,
 				)
 			keys = state.buffer_digests if self.calibration.config.distinct_prompts else None
-			score = self.scorer.score(window, keys)
+			score = exact.score(window, keys)
 			state.windows += 1
-			p_value = self.calibration.p_value(score)
+			p_value = self.calibration.p_value(score, exact.window_size)
 			state.statistic = self.spec.update(state.statistic, p_value)
-			reached = self.calibration.level(self.accumulator, state.statistic, self.threshold_mode)
+			reached = (
+				sum(
+					state.statistic > cutoff
+					for cutoff in self.hybrid.confirmation_thresholds[self.accumulator].thresholds
+				)
+				if self.hybrid is not None
+				else self.calibration.level(self.accumulator, state.statistic, self.threshold_mode)
+			)
 			if self.actions == "direct":
 				reached = 4 if reached >= 4 else 0
 			if reached > state.level:
 				# The witness ranks the queries that were scored, so repeats appear once.
 				kept = distinct(keys) if keys is not None else list(range(len(window)))
-				values = self.scorer.witness(window[kept])
+				values = exact.witness(window[kept])
 				top = np.argsort(-values)[: self.witness_size]
 				witness = tuple((state.buffer_digests[kept[i]], float(values[i])) for i in top)
 			state.level = max(state.level, reached)
@@ -621,6 +703,14 @@ class MMDPolicy(_HorizonPolicy):
 			statistic=state.statistic,
 			deceive=deceive,
 			witness=witness,
+			hybrid={
+				"screen_score": screen_score,
+				"confirmation": state.confirmation,
+				"screen_scale": state.screen_scale,
+				"exact_size": exact.window_size,
+			}
+			if self.hybrid is not None
+			else None,
 			reason="detector" if state.level >= 2 else None,
 		)
 

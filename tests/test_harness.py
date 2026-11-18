@@ -1,4 +1,5 @@
 import hashlib
+import json
 import math
 import threading
 from pathlib import Path
@@ -12,6 +13,7 @@ from harness.calibration import (
 	BenignRequest,
 	Calibration,
 	HarnessConfig,
+	HybridConfig,
 	LevelThresholds,
 	binomial_upper,
 	calibrate,
@@ -980,3 +982,163 @@ def test_cluster_evidence_reports_pooled_scores_without_policy_changes(
 	assert cluster["ranks"]["coverage"] is not None
 	assert cluster["ranks"]["signals"]["metrics"]["novelty_mean_nn"]["value"] is not None
 	assert calibration.model_dump_json() == before
+
+
+def test_hybrid_calibration_matches_replay(tmp_path: Path) -> None:
+	encoder = FakeEncoder()
+	requests = _benign("hybrid-policy", 30, 18)
+	calibration, references = calibrate(
+		config=HarnessConfig(
+			window_size=4,
+			reference_windows=3,
+			bandwidth_sample=20,
+			horizon_attempts=16,
+			horizon_seconds=16,
+			aggregate_enabled=False,
+		),
+		encoder=encoder,
+		fitting=_benign("hybrid-fit", 2, 12),
+		score_calibration=_benign("hybrid-score", 20, 18),
+		policy_calibration=requests,
+		hybrid=HybridConfig(min_requests=2, flag_rate=0.2, audit_rate=0.25),
+	)
+	save_calibration(tmp_path, calibration, references)
+	calibration, scorer = load_calibration(tmp_path)
+	hybrid = calibration.hybrid
+	assert hybrid is not None
+	assert hybrid.screen_flag_rate <= hybrid.settings.flag_rate
+	output = tmp_path / "replay.jsonl"
+	summary = replay(
+		calibration=calibration,
+		scorer=scorer,
+		requests=requests,
+		output=output,
+		policy="hybrid-mmd",
+		encoder=encoder,
+	)
+	counts = summary["hybrid"]
+	assert counts["audited_horizons"] > 0
+	assert (
+		counts["audited_horizons"] + counts["flagged_horizons"] == hybrid.policy_promoted_horizons
+	)
+	assert counts["confirmed_scoring_horizons"] == hybrid.policy_scored_horizons
+	assert (
+		list(summary["reached_rate"].values()) == hybrid.confirmation_thresholds["paper"].achieved
+	)
+	rows = [json.loads(line) for line in output.read_text().splitlines()]
+	assert any(row.get("hybrid", {}).get("screen_score") is not None for row in rows)
+	plain = replay(
+		calibration=calibration,
+		scorer=scorer,
+		requests=requests,
+		output=tmp_path / "plain.jsonl",
+		policy="mmd",
+		encoder=encoder,
+	)
+	assert summary["windows"] < plain["windows"]
+
+	# Force a flag at the third request to exercise the persisted transition independently
+	# of the feature scores in this benign fixture.
+	hybrid.settings.audit_rate = 0
+	hybrid.settings.min_requests = 3
+	hybrid.threshold = -1
+	path = tmp_path / "state.sqlite"
+	store = SQLiteStore(path, "hybrid-test")
+	policy = MMDPolicy(calibration, scorer, encoder=encoder, hybrid=True, store=store)
+	assert policy.admit("account", "one", 0).hybrid is not None
+	store.close()
+
+	store = SQLiteStore(path, "hybrid-test")
+	policy = MMDPolicy(calibration, scorer, encoder=encoder, hybrid=True, store=store)
+	second = policy.admit("account", "two", 1)
+	assert second.hybrid is not None and second.hybrid["confirmation"] is None
+	flag = policy.admit("account", "three", 2)
+	assert flag.hybrid is not None and flag.hybrid["confirmation"] == "flag"
+	state = policy.state("account")
+	assert state is not None and state.screen is None and not state.buffer
+	store.close()
+
+	store = SQLiteStore(path, "hybrid-test")
+	policy = MMDPolicy(calibration, scorer, encoder=encoder, hybrid=True, store=store)
+	for i in range(3, 7):
+		decision = policy.admit("account", str(i), i)
+		assert decision.window_completed == (i == 6)
+	assert decision.p_value is not None
+	reset = policy.admit("account", "new horizon", 16)
+	assert reset.attempt == 1
+	assert reset.hybrid is not None and reset.hybrid["confirmation"] is None
+	store.close()
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+def test_multiscale_confirmation_and_resume(tmp_path: Path, buffered: bool) -> None:
+	encoder = FakeEncoder()
+	requests = _benign("policy-multi", 12, 104)
+	cal, references = calibrate(
+		config=HarnessConfig(
+			window_size=50, reference_windows=2, bandwidth_sample=40, aggregate_enabled=False
+		),
+		encoder=encoder,
+		fitting=_benign("fit-multi", 2, 60),
+		score_calibration=_benign("score-multi", 10, 104),
+		policy_calibration=requests,
+		hybrid=HybridConfig(profile="H6", buffered=buffered, flag_rate=0.4, audit_rate=0),
+	)
+	save_calibration(tmp_path, cal, references)
+	cal, scorer = load_calibration(tmp_path)
+	hybrid = cal.hybrid
+	assert hybrid
+	assert set(hybrid.extra_nulls) == {10, 25}
+	assert set(hybrid.normalizers) == {10, 25, 50, 100}
+	assert hybrid.screen_flag_rate <= 0.4
+	for acc in ("paper", "instantaneous"):
+		result = replay(
+			calibration=cal,
+			scorer=scorer,
+			encoder=encoder,
+			requests=requests,
+			policy="hybrid-mmd",
+			accumulator=acc,
+			output=tmp_path / "decisions.jsonl",
+			measure=True,
+		)
+		assert result["hybrid"]["flagged_horizons"] == hybrid.policy_promoted_horizons
+		assert result["hybrid"]["confirmed_scoring_horizons"] == hybrid.policy_scored_horizons
+		assert list(result["reached_rate"].values()) == hybrid.confirmation_thresholds[acc].achieved
+		assert result["peak_account_vector_bytes"] > 0
+
+	hybrid.threshold = -1
+	hybrid.confirmation_thresholds["paper"].thresholds = [1e9] * 4
+	path = tmp_path / "multi.sqlite"
+	for start, end in ((0, 9), (9, 10), (10, 20)):
+		store = SQLiteStore(path, "multi")
+		policy = MMDPolicy(cal, scorer, encoder=encoder, hybrid=True, store=store)
+		for i in range(start, end):
+			result_row = policy.admit("a", str(i), i)
+			assert result_row.window_completed == (i == 19 or (i == 9 and buffered))
+			if i >= 9:
+				assert result_row.hybrid and result_row.hybrid["exact_size"] == 10
+		store.close()
+
+
+def test_strided_and_elapsed_screen_eligibility(
+	calibrated: tuple[Calibration, WindowScorer],
+) -> None:
+	from harness.hybrid import PROFILES, MMDScreen
+
+	_, scorer = calibrated
+	screen = MMDScreen(scorer, 4, 42)
+	state = None
+	ticks = []
+	for i in range(31):
+		state, scores = screen.observe(scorer.references[0, 0], state, i, PROFILES["H4"], 8)
+		if scores:
+			ticks.append(i + 1)
+	assert ticks == [20, 25, 30]
+	assert state and len(state.history) == 20
+	state = None
+	for i in range(8):
+		state, scores = screen.observe(scorer.references[0, 0], state, i, PROFILES["T5"], 8)
+	assert scores
+	state, scores = screen.observe(scorer.references[0, 0], state, 307, PROFILES["T5"], 8)
+	assert not scores and len(state.history) == 1

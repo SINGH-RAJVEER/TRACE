@@ -1,6 +1,7 @@
 """Replay a fixed request stream through one policy and record every decision."""
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,7 +20,7 @@ from harness.policy import (
 )
 from harness.serialization import detector_text
 from harness.shadow import ShadowMonitor, assign, request_domain
-from harness.store import StateStore
+from harness.store import MemoryStore, StateStore
 
 
 def make_policy(
@@ -55,7 +56,7 @@ def make_policy(
 		return RatePolicy(
 			calibration.baselines["rate_per_minute"].thresholds[0], *horizon, store=store
 		)
-	if name == "mmd":
+	if name in {"mmd", "hybrid-mmd"}:
 		return MMDPolicy(
 			calibration,
 			scorer,
@@ -66,8 +67,9 @@ def make_policy(
 			deception_key=deception_key,
 			actions=actions,
 			store=store,
+			hybrid=name == "hybrid-mmd",
 		)
-	raise ValueError("policy must be allow, quota, rate, or mmd")
+	raise ValueError("policy must be allow, quota, rate, mmd, or hybrid-mmd")
 
 
 def replay(
@@ -84,18 +86,24 @@ def replay(
 	deception_rate: float = 1.0,
 	deception_key: bytes | None = None,
 	actions: Literal["graduated", "direct"] = "graduated",
+	measure: bool = False,
 ) -> dict[str, Any]:
 	"""Process requests in file order. Requests without a time are spaced one second apart.
 
 	The summary counts, per account horizon, the highest level reached. On benign traffic its
 	rates are the account-level false-escalation rates FPR_1 to FPR_4 over all horizons;
-	`reached_rate_scored` restricts them to horizons with at least a window's worth of
-	attempts, the denominator every defense's thresholds were fitted on.
+	Scored rates use horizons with an exact score for hybrid MMD. Its calibration uses
+	all horizons, including accounts that never reach confirmation.
 	"""
+	store = MemoryStore()
+	latencies = []
+	cpu_ns = 0
+	peak_vector_bytes = 0
 	runner = make_policy(
 		policy,
 		calibration,
 		scorer,
+		store=store,
 		accumulator=accumulator,
 		thresholds=thresholds,
 		l4_action=l4_action,
@@ -104,26 +112,45 @@ def replay(
 		actions=actions,
 	)
 	embeddings = None
-	if policy == "mmd":
+	uses_mmd = policy in {"mmd", "hybrid-mmd"}
+	if uses_mmd:
 		if encoder is None:
 			raise ValueError("the mmd policy needs an encoder")
+		if policy == "hybrid-mmd" and calibration.hybrid is not None:
+			profile = calibration.hybrid.settings.layout(scorer.window_size)
+			if profile.seconds and any(r.time is None for r in requests):
+				raise ValueError("time-based screening needs request times")
 		task = calibration.config.task
 		embeddings = encoder.encode([detector_text(task, request.text) for request in requests])
 	peaks: list[int] = []
 	unit_of: dict[str, int] = {}
 	scored: set[int] = set()
+	promoted: dict[int, str] = {}
 	windows = 0
 	deceived = 0
 	output.parent.mkdir(parents=True, exist_ok=True)
-	with output.open("w", encoding="utf-8") as sink:
+	# Replay owns a private store. Avoid copying every account on every request.
+	with output.open("w", encoding="utf-8") as sink, store.transaction() as tx:
 		for index, request in enumerate(requests):
 			now = request.time if request.time is not None else float(index)
-			decision = runner.admit(
+			if measure:
+				start = time.perf_counter_ns()
+				cpu = time.process_time_ns()
+			decision = runner.admit_in_transaction(
+				tx,
 				request.account,
 				request.text,
 				now,
 				embedding=None if embeddings is None else embeddings[index],
 			)
+			if measure:
+				cpu_ns += time.process_time_ns() - cpu
+				latencies.append(time.perf_counter_ns() - start)
+				state = store.accounts[request.account]
+				size = sum(v.nbytes for v in state.buffer)
+				if state.screen is not None:
+					size += state.screen.total.nbytes * (1 + len(state.screen.history))
+				peak_vector_bytes = max(peak_vector_bytes, size)
 			if decision.attempt == 1:
 				unit_of[request.account] = len(peaks)
 				peaks.append(0)
@@ -132,9 +159,10 @@ def replay(
 			deceived += decision.deceive
 			if decision.window_completed:
 				windows += 1
-			# A horizon is scored once it holds a complete window's worth of attempts, the
-			# population every defense's thresholds were fitted on.
-			if decision.attempt >= calibration.config.window_size:
+			# A hybrid account can screen for many attempts without an exact score.
+			if decision.window_completed or (
+				policy != "hybrid-mmd" and decision.attempt >= calibration.config.window_size
+			):
 				scored.add(unit)
 			record = {
 				"index": index,
@@ -148,24 +176,49 @@ def replay(
 				"statistic": decision.statistic,
 				"deceive": decision.deceive,
 			}
+			if decision.hybrid is not None:
+				record["hybrid"] = decision.hybrid
+				if reason := decision.hybrid["confirmation"]:
+					promoted[unit] = reason
 			sink.write(json.dumps(record) + "\n")
 	units = len(peaks)
 	levels = (
 		{1, 2, 3, 4}
-		if policy == "mmd" and actions == "graduated"
+		if uses_mmd and actions == "graduated"
 		else ({4} if policy != "allow" else set())
 	)
 	return {
 		"horizon_policy": calibration.horizon_policy,
 		"policy": policy,
-		"accumulator": accumulator if policy == "mmd" else None,
-		"actions": actions if policy == "mmd" else None,
-		"thresholds": thresholds if policy == "mmd" else None,
+		"accumulator": accumulator if uses_mmd else None,
+		"actions": actions if uses_mmd else None,
+		"thresholds": thresholds if uses_mmd else None,
 		"requests": len(requests),
 		"horizons": units,
 		"unscored_horizons": units - len(scored) if policy != "allow" else None,
 		"windows": windows,
-		"l4_action": l4_action if policy == "mmd" else None,
+		**(
+			{
+				"cpu_ms": cpu_ns / 1e6,
+				"p95_ms": float(np.percentile(latencies, 95)) / 1e6,
+				"peak_account_vector_bytes": peak_vector_bytes,
+			}
+			if measure and latencies
+			else {}
+		),
+		**(
+			{
+				"hybrid": {
+					"qualified": False,
+					"flagged_horizons": sum(reason == "flag" for reason in promoted.values()),
+					"audited_horizons": sum(reason == "audit" for reason in promoted.values()),
+					"confirmed_scoring_horizons": len(scored),
+				}
+			}
+			if policy == "hybrid-mmd"
+			else {}
+		),
+		"l4_action": l4_action if uses_mmd else None,
 		"deceived": deceived,
 		"implemented_levels": sorted(levels),
 		"reached": {
@@ -178,7 +231,7 @@ def replay(
 			else None
 			for level in range(1, 5)
 		},
-		# Over horizons with a complete window, the denominator the thresholds were fitted on.
+		# Separate diagnostic denominator for horizons that reached scoring.
 		"reached_rate_scored": {
 			f"L{level}": sum(peaks[unit] >= level for unit in scored) / len(scored)
 			if scored and level in levels

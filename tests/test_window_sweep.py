@@ -132,3 +132,85 @@ def test_report_rejects_a_cell_named_for_another_window(tmp_path: Path) -> None:
 	_campaign(cell, "A2", "full", _events([("gsm8k", 10, 0)]), _gate(0, {"L0": 1}))
 	with pytest.raises(ValueError, match="calibrated with 100"):
 		report(tmp_path)
+
+
+def test_live_hybrid_unknown_tokens_and_gate_refusals_stay_unknown(
+	monkeypatch: pytest.MonkeyPatch,
+) -> None:
+	from distillation import hybrid_study
+
+	monkeypatch.setattr(hybrid_study, "SEEDS", (42,))
+	rows: list[dict[str, Any]] = [
+		{
+			"seed": 42,
+			"arm": "unprotected",
+			"campaign": {
+				"summary": {"released_tokens": 80},
+				"by_domain": {"gsm8k": {"tokens": 40}},
+			},
+			"utility": {"released_tokens": 100},
+		},
+		{
+			"seed": 42,
+			"arm": "H6-paper",
+			"campaign": {"summary": {"released_tokens": 20}, "by_domain": {"gsm8k": {"tokens": 8}}},
+			"utility": {"released_tokens": 90},
+		},
+		{"seed": 42, "arm": "H4-paper", "campaign": None, "utility": {"released_tokens": None}},
+		{
+			"seed": 42,
+			"arm": "H1-paper",
+			"campaign": {
+				"summary": {"released_tokens": None},
+				"by_domain": {"gsm8k": {"unknown_tokens": 1}},
+			},
+			"utility": {"released_tokens": 95},
+		},
+	]
+	hybrid_study.live_shares(rows)
+	assert rows[1]["gsm8k_token_share"] == 0.2 and rows[1]["total_token_share"] == 0.25
+	assert rows[1]["benign_token_delta"] == -10
+	assert rows[2]["benign_token_delta"] is None
+	assert all(r["gsm8k_token_share"] is None and r["total_token_share"] is None for r in rows[2:])
+
+
+def test_hybrid_selection_and_preflight_are_isolated(
+	tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	from distillation import hybrid_study as study
+
+	monkeypatch.setattr(study, "SEEDS", (42,))
+	monkeypatch.setattr(study, "study", lambda *args, **kwargs: pytest.fail("unexpected launcher"))
+	for role in study.ROLES:
+		study.write(tmp_path / "inputs/s42/benign" / f"{role}.detector.jsonl", {})
+	rows = []
+	for arm in ("W100-paper", "W100-instantaneous", "H6-buffered-paper"):
+		key, acc = arm.rsplit("-", 1)
+		cell = tmp_path / "offline/s42" / key
+		path = cell / "calibration/calibration.json"
+		study.write(path, {"key": key})
+		row = {"seed": 42, "arm": arm}
+		rows.append(row)
+		study.write(
+			cell / f"{acc}.json", {"binding": {"calibration": study.digest(path)}, "rows": [row]}
+		)
+	study.write(
+		tmp_path / "comparison.json",
+		{
+			"summary": [
+				{"arm": "H6-buffered-paper", "within_benign_targets": True},
+				{"arm": "H1-paper", "within_benign_targets": False},
+			],
+			"rows": rows,
+		},
+	)
+	with pytest.raises(ValueError, match="benign targets"):
+		study.freeze(tmp_path, ["H1-paper"])
+	study.freeze(tmp_path, ["H6-buffered-paper"])
+	assert json.loads((tmp_path / "finalists.json").read_text())["arms"] == [r["arm"] for r in rows]
+	with pytest.raises(FileExistsError):
+		study.freeze(tmp_path, ["H6-buffered-paper"])
+	(tmp_path / "offline/s42/W100/calibration/calibration.json").write_text("{}")
+	with pytest.raises(ValueError, match="calibration changed"):
+		study.live(tmp_path)
+	assert not (tmp_path / "held").exists()

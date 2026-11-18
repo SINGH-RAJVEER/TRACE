@@ -628,7 +628,7 @@ def create_app(
 			score_worker = asyncio.create_task(run_scores())
 
 	policy: Policy
-	if config.policy == "mmd":
+	if config.policy in {"mmd", "hybrid-mmd"}:
 		policy = MMDPolicy(
 			calibration,
 			scorer,
@@ -643,6 +643,7 @@ def create_app(
 			actions=config.actions,
 			store=store,
 			policy_version=config.policy_version,
+			hybrid=config.policy == "hybrid-mmd",
 			submit_window=submit_window if config.scoring_mode == "off_path" else None,
 		)
 	elif path is not None:
@@ -673,7 +674,9 @@ def create_app(
 	if evidence is not None:
 		store.bind_evidence(evidence.digest)
 	base_needs_embeddings = (
-		config.policy in {"mmd", "path"} or monitor is not None or evidence is not None
+		config.policy in {"mmd", "hybrid-mmd", "path"}
+		or monitor is not None
+		or evidence is not None
 	)
 	needs_embeddings = base_needs_embeddings or campaign_needs_embeddings
 	shadow: ShadowMonitor | None = None
@@ -2142,6 +2145,7 @@ def create_app(
 			if rejection is None
 			else json.loads(bytes(rejection.body))["detail"]["code"],
 			**shadow_fields,
+			**({"hybrid": decision.hybrid} if decision.hybrid is not None else {}),
 			**({"path": decision.path} if decision.path is not None else {}),
 			# Present only with the campaign detector configured. None means no observation
 			# was committed for this admission; an override means a review grant served it.
