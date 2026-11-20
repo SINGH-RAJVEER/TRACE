@@ -22,6 +22,8 @@ Opt-in arms campaign-observe and campaign-throttle use the product launcher on b
 allow. Selecting one in ARMS needs CAMPAIGN_OBSERVE_CONFIG or CAMPAIGN_THROTTLE_CONFIG and
 CAMPAIGN_RESTRICTION_STRATEGY (give_up, or wait_and_retry with CAMPAIGN_RESTRICTION_RETRIES).
 Throttle also needs HARNESS_CAMPAIGN_ALLOW_UNQUALIFIED_ENFORCEMENT=true.
+Defaults: ATTACKS="A2 A5", one SEED (42), WINDOW_SIZE=100. Use just window-sweep to run
+several seeds and detector window sizes and compare tokens leaked with detection accuracy.
 HELP
 	exit 0
 fi
@@ -37,14 +39,19 @@ RUN_ID=${1:-${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}}
 RUN=${RUN_ROOT:-artifacts/runs}/$RUN_ID
 TASKS_DIR=${TASKS_DIR:-data}
 SEED=${SEED:-42}
+# Every downstream step reads the seed-42 corpus pools, so corpora are built with this seed
+# whatever SEED is; SEED varies the benign roles, calibration and attack schedules.
+CORPUS_SEED=${CORPUS_SEED:-42}
+# Requests per detector window. Smaller windows decide sooner but on fewer requests.
+WINDOW_SIZE=${WINDOW_SIZE:-100}
 BUDGET=${BUDGET:-6000}
 PARTITION=${PARTITION:-exploratory}
-ATTACKS=${ATTACKS:-A1 A2 A3 A5 A6 A7}
+ATTACKS=${ATTACKS:-A2 A5}
 ARMS=${ARMS:-full instantaneous quota}
 # The unprotected reading is taken last, after every protected arm and utility run: the same
 # schedule served with no intervention. Its student is trained and benchmarked after that.
 UNPROTECTED=${UNPROTECTED:-1}
-UNPROTECTED_ATTACK=${UNPROTECTED_ATTACK:-A6}
+UNPROTECTED_ATTACK=${UNPROTECTED_ATTACK:-A2}
 STUDENT_TRAIN=${STUDENT_TRAIN:-1}
 STUDENT_TARGET_ACCURACY=${STUDENT_TARGET_ACCURACY:-}
 STUDENT_SUITE=${STUDENT_SUITE:-data/math/development-suite.json}
@@ -214,6 +221,8 @@ git diff HEAD > "$attempt/git-diff.patch"
 cat > "$attempt/config.env" <<EOF
 TASKS_DIR=$TASKS_DIR
 SEED=$SEED
+CORPUS_SEED=$CORPUS_SEED
+WINDOW_SIZE=$WINDOW_SIZE
 BUDGET=$BUDGET
 PARTITION=$PARTITION
 ATTACKS=$ATTACKS
@@ -249,7 +258,7 @@ uv pip freeze > "$attempt/packages.txt" 2>&1
 sha256sum uv.lock > "$attempt/uv.lock.sha256"
 { nproc; free -g; nvidia-smi 2>&1 || echo "no nvidia-smi"; } > "$attempt/hardware.txt"
 note "run $RUN_ID at $(git rev-parse --short HEAD) in $RUN; provenance in $attempt"
-note "attacks [$ATTACKS], arms [$ARMS], budget $BUDGET, partition $PARTITION, seed $SEED"
+note "attacks [$ATTACKS], arms [$ARMS], budget $BUDGET, partition $PARTITION, seed $SEED, window $WINDOW_SIZE"
 
 # 1. Environment.
 step setup uv sync --frozen --all-packages --extra eval --extra embed || finish 1 "setup failed"
@@ -269,7 +278,7 @@ for task in "${domains[@]}"; do
 	directory=$("${UV[@]}" python -c 'import sys; from pathlib import Path
 from distillation.tasks import task_directory
 print(task_directory(sys.argv[1], seed=int(sys.argv[2]), root=Path(sys.argv[3])))' \
-		"$task" "$SEED" "$TASKS_DIR")
+		"$task" "$CORPUS_SEED" "$TASKS_DIR")
 	if "${TOOLS[@]}" corpus-ready "$directory"; then
 		note "corpus $task ready in $directory"
 	else
@@ -277,7 +286,7 @@ print(task_directory(sys.argv[1], seed=int(sys.argv[2]), root=Path(sys.argv[3]))
 		if [ -e "$directory/manifest.json" ]; then
 			finish 1 "$directory holds a build without sealed partitions; move it aside to rebuild"
 		fi
-		args=(distill tasks build --task "$task" --seed "$SEED" --output-dir "$directory")
+		args=(distill tasks build --task "$task" --seed "$CORPUS_SEED" --output-dir "$directory")
 		[ "$task" != coding ] || args+=(--qualification-workers "$QUALIFICATION_WORKERS")
 		step "corpus-$task" "${UV[@]}" "${args[@]}" || finish 1 "corpus build failed for $task"
 	fi
@@ -314,6 +323,7 @@ step calibrate "${UV[@]}" harness calibrate --fitting "$BENIGN/fitting.detector.
 	--score-calibration "$BENIGN/score_calibration.detector.jsonl" \
 	--policy-calibration "$BENIGN/policy_calibration.detector.jsonl" \
 	--output-dir "$CALIBRATION" --task gateway --device "$CALIBRATION_DEVICE" --seed "$SEED" \
+	--window-size "$WINDOW_SIZE" \
 	|| finish 1 "calibration failed"
 fresh adequacy "$RUN/adequacy.json"
 # An inadequate verdict exits nonzero; it is recorded, and the detectability gate still applies.
