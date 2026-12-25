@@ -17,6 +17,7 @@ build/
 .jj/
 artifacts/
 # The frozen v4 method checks write here by default.
+legacy/
 outputs/
 data/
 /paper/*/main.pdf
