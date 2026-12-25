@@ -43,6 +43,14 @@ harness-legacy:
 study *args:
 	bash scripts/study.sh "$@"
 
+# Sweep detector window sizes over A2 and A5 for three seeds; reports tokens leaked vs accuracy.
+window-sweep *args:
+	bash scripts/window-sweep.sh "$@"
+
+# Rebuild a sweep's window-sweep.md/.tsv/.json from its finished cells.
+window-sweep-report sweep:
+	uv run --frozen --extra embed python -m distillation.window_sweep "$1"
+
 # GPU host only: teacher headroom and clean-student gates; requires study declarations.
 baseline-gates *args:
 	bash scripts/baseline-gates.sh "$@"
